@@ -476,6 +476,35 @@ void HAL_TIM_PWM_MspDeInit(TIM_HandleTypeDef* htim_pwm)
 
 }
 
+void HAL_ADC_MspInit(ADC_HandleTypeDef *hadc)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    RCC_PeriphCLKInitTypeDef PeriphClkInitStruct = {0};
+
+    if (hadc->Instance == ADC1)
+    {
+        // Configure ADC clock
+        PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_ADCDAC;
+        PeriphClkInitStruct.AdcDacClockSelection = RCC_ADCDACCLKSOURCE_HSI;
+
+        if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
+        {
+            Error_Handler();
+        }
+
+        // Enable ADC and GPIO clocks
+        __HAL_RCC_ADC_CLK_ENABLE();
+        __HAL_RCC_GPIOA_CLK_ENABLE();
+
+        // Configure PA1 as analog input
+        GPIO_InitStruct.Pin = GPIO_PIN_1;
+        GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+        GPIO_InitStruct.Pull = GPIO_NOPULL;
+
+        HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+    }
+}
+
 /* USER CODE BEGIN 1 */
 
 /* USER CODE END 1 */

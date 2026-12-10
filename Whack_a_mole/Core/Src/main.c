@@ -26,6 +26,13 @@
 #include "stopwatch.h"
 
 #include "Adafruit_ST7735_API.h"
+#include "field_optimized.h"
+#include "hole_optimized.h"
+#include "greenmole_optimized.h"
+#include "redmole_optimized.h"
+#include "yellowmole_optimized.h"
+#include "bluemole_optimized.h"
+#include "goldmole_optimized.h"
 #include "Adafruit_ST7735_Macros.h"
 #include "Adafruit_ST77xx_Macros.h"
 #include "Adafruit_TFTShield18_API.h"
@@ -59,10 +66,34 @@ typedef struct {
   int hit;
 } GuitarHeroNote;
 
+/* ===== WHACK-A-MOLE GAME STATES ===== */
+
+typedef enum {
+    WM_WELCOME,
+    WM_COUNTDOWN,
+    WM_WAITING,
+    WM_HOLE,
+    WM_MOLE,
+    WM_RESULTS
+} WhackAMoleState;
+
+/* ===== MOLE COLORS ===== */
+
+typedef enum {
+    MOLE_RED = 0,
+    MOLE_GREEN = 1,
+    MOLE_YELLOW = 2,
+    MOLE_BLUE = 3,
+    MOLE_GOLD = 4
+} MoleColor;
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+#define WM_GAME_DURATION_TICKS 6000  // 60 seconds
+#define WM_SELECT_HOLD_TICKS 100    // 1 second hold
 
 /* USER CODE END PD */
 
@@ -85,6 +116,7 @@ SPI_HandleTypeDef hspi2;
 DMA_HandleTypeDef handle_GPDMA1_Channel7;
 
 TIM_HandleTypeDef htim1;
+ADC_HandleTypeDef hadc1;
 
 /* USER CODE BEGIN PV */
 
@@ -134,6 +166,78 @@ const int ghNoteSequence[28] = {0, 0, 1, 2, 1, 0, 3, 2, 1, 1, 0, 2, 3, 2,
 // Original rhythm pattern in half-beat units
 const int ghNoteDuration[28] = {2, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2, 1, 1,
                                 2, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 4};
+/* ===== WHACK-A-MOLE VARIABLES ===== */
+
+WhackAMoleState wmState = WM_WELCOME;
+
+// Game statistics
+int wmScore = 0;
+int wmHighScore = 0;
+int wmHits = 0;
+int wmMisses = 0;
+int wmCombo = 0;
+
+// Top 5 leaderboard (RAM only)
+#define WM_LEADERBOARD_SIZE 5
+
+int wmHighScores[WM_LEADERBOARD_SIZE] = {0, 0, 0, 0, 0};
+
+// Difficulty selection
+int wmDifficulty = 1;
+int wmDisplayedDifficulty = -1;
+
+// Current mole information
+#define MAX_MOLES 5
+
+typedef struct {
+    int active;
+    MoleColor color;
+    int holePosition;
+    int x;
+    int y;
+    int requiredButton;
+    uint32_t spawnTime;
+} ActiveMole;
+
+ActiveMole activeMoles[MAX_MOLES] = {0};
+
+int previousHoleByColor[5] = {-1, -1, -1, -1, -1};
+
+int moleX = 0;
+int moleY = 0;
+int goldButton = -1;
+
+// Game timing
+uint32_t wmStateStartTime = 0;
+uint32_t wmGameStartTime = 0;
+uint32_t lastGoldSpawnTime = 0;
+uint32_t lastRegularSpawnTime = 0;
+
+// SELECT button hold tracking
+uint32_t wmSelectPressStartTime = 0;
+int wmSelectHoldHandled = 0;
+
+// Countdown display tracking
+int wmLastDisplayedSeconds = -1;
+
+// Scoring constants
+#define NORMAL_MOLE_POINTS 10
+#define GOLD_MOLE_POINTS 50
+#define COMBO_REQUIREMENT 5
+#define COMBO_MULTIPLIER 3
+
+// Golden mole spawn chance
+#define GOLD_MOLE_CHANCE 5
+
+/* ===== DIFFICULTY SETTINGS ===== */
+
+const int wmColorCount[3] = {2, 3, 4};
+
+const uint32_t wmWaitTicks[3] = {250, 150, 75};
+
+const uint32_t wmHoleTicks[3] = {50, 35, 25};
+
+const uint32_t wmMoleTicks[3] = {450, 200, 125};
 
 /* USER CODE END PV */
 
@@ -147,6 +251,8 @@ static void MX_ICACHE_Init(void);
 static void MX_SPI2_Init(void);
 static void MX_RNG_Init(void);
 static void MX_TIM1_Init(void);
+static void MX_ADC1_Init(void);
+uint32_t readPotentiometer(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -200,6 +306,34 @@ void gameLEDOn(int color) {
   }
 }
 
+void updateMoleLEDs(void)
+{
+    gameLEDsOff();
+
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        if (!activeMoles[i].active)
+        {
+            continue;
+        }
+
+        int ledColor;
+
+        if (activeMoles[i].color == MOLE_GOLD)
+        {
+            // Gold mole uses its randomly selected available color
+            ledColor = activeMoles[i].requiredButton;
+        }
+        else
+        {
+            // Regular mole uses its own color
+            ledColor = activeMoles[i].color;
+        }
+
+        gameLEDOn(ledColor);
+    }
+}
+
 /* Check which button is pressed */
 // Return the state of all four buttons
 uint8_t readButtonStates(void) {
@@ -243,31 +377,680 @@ int readGameButton(void) {
   return -1;
 }
 
-/* ===== GUITAR HERO WELCOME SCREEN ===== */
+void drawWhackAMoleHole(int x, int y);
+void drawWhackAMoleField(void);
+void drawWhackAMoleScreen(void);
+void drawWhackAMoleHoles(void);
 
-void showGuitarHeroWelcome(void) {
-  Display_fillScreen(ST7735_BLACK);
+void showGuitarHeroWelcome(void)
+{
+  
+    drawWhackAMoleField();
 
-  Display_setTextSize(2, 2);
-  Display_setTextColor(ST7735_WHITE);
-  Display_setCursor(15, 15);
-  Display_print("GUITAR HERO");
+    // Dark panels behind text for better readability
+    Display_fillRect(5, 8, 150, 50, ST7735_BLACK);
+    Display_drawRect(5, 8, 150, 50, ST7735_GREEN);
 
-  Display_setTextSize(1, 1);
-  Display_setTextColor(ST7735_YELLOW);
-  Display_setCursor(20, 45);
-  Display_print("You Give Love");
+    Display_fillRect(5, 58, 150, 38, ST7735_BLACK);
+    Display_drawRect(5, 58, 150, 38, ST7735_YELLOW);
 
-  Display_setCursor(50, 57);
-  Display_print("a Bad Name");
+    Display_fillRect(5, 98, 150, 22, ST7735_BLACK);
+    Display_drawRect(5, 98, 150, 22, ST7735_GREEN);
 
-  Display_setTextColor(ST7735_WHITE);
-  Display_setCursor(59, 72);
-  Display_print("Bon Jovi");
+    Display_setTextSize(2, 2);
+    Display_setTextColor(ST7735_GREEN);
+    Display_setCursor(38, 15);
+    Display_print("WHACK-A");
 
-  Display_setTextColor(ST7735_GREEN);
-  Display_setCursor(20, 95);
-  Display_print("Press SELECT to start");
+    Display_setCursor(56, 35);
+    Display_print("MOLE");
+
+    Display_setTextSize(1, 1);
+    Display_setTextColor(ST7735_WHITE);
+    Display_setCursor(20, 65);
+    Display_print("Match the mole color");
+
+    Display_setTextColor(ST7735_YELLOW);
+    Display_setCursor(17, 80);
+    Display_print("Gold = Bonus Points");
+
+    Display_setTextColor(ST7735_GREEN);
+    Display_setCursor(17, 105);
+    Display_print("Press SELECT to start");
+}
+
+void updateHighScores(void)
+{
+    for (int i = 0; i < WM_LEADERBOARD_SIZE; i++)
+    {
+        if (wmScore > wmHighScores[i])
+        {
+            for (int j = WM_LEADERBOARD_SIZE - 1; j > i; j--)
+            {
+                wmHighScores[j] = wmHighScores[j - 1];
+            }
+
+            wmHighScores[i] = wmScore;
+            break;
+        }
+    }
+
+    wmHighScore = wmHighScores[0];
+}
+
+void showWhackAMoleResults(void)
+{
+    char text[30];
+
+    Display_fillScreen(ST7735_BLACK);
+
+    Display_setTextSize(2, 2);
+    Display_setTextColor(ST7735_GREEN);
+    Display_setCursor(25, 3);
+    Display_print("GAME OVER");
+
+    Display_setTextSize(1, 1);
+    Display_setTextColor(ST7735_WHITE);
+
+    snprintf(text, sizeof(text), "Score:%d Hits:%d", wmScore, wmHits);
+    Display_setCursor(8, 25);
+    Display_print(text);
+
+    snprintf(text, sizeof(text), "Misses:%d", wmMisses);
+    Display_setCursor(8, 36);
+    Display_print(text);
+
+    Display_setTextColor(ST7735_YELLOW);
+    Display_setCursor(8, 49);
+    Display_print("TOP 5 HIGH SCORES");
+
+    Display_setTextColor(ST7735_WHITE);
+
+    for (int i = 0; i < WM_LEADERBOARD_SIZE; i++)
+    {
+        snprintf(text, sizeof(text), "%d. %d", i + 1, wmHighScores[i]);
+        Display_setCursor(20, 61 + (i * 9));
+        Display_print(text);
+    }
+
+    Display_setTextColor(ST7735_YELLOW);
+    Display_setCursor(8, 115);
+    Display_print("SELECT to play again");
+}
+
+/* ===== WHACK-A-MOLE GRAPHICS ===== */
+
+void drawWhackAMoleField(void)
+{
+    Display_drawRGBBitmap(
+        0,
+        0,
+        (uint16_t *)field_optimized,
+        FIELD_OPT_WIDTH,
+        FIELD_OPT_HEIGHT
+    );
+}
+
+void drawWhackAMoleHole(int x, int y)
+{
+    Display_drawRGBBitmapMask(
+        x,
+        y,
+        (uint16_t *)hole_sprite,
+        40,
+        40,
+        (uint8_t *)hole_mask
+    );
+}
+
+
+void restoreMoleBackground(int x, int y)
+{
+    static uint16_t restoreBuffer[40 * 40];
+
+    for (int row = 0; row < 40; row++)
+    {
+        for (int col = 0; col < 40; col++)
+        {
+            restoreBuffer[row * 40 + col] =
+                field_optimized[(y + row) * FIELD_OPT_WIDTH + (x + col)];
+        }
+    }
+
+    Display_drawRGBBitmap(x, y, restoreBuffer, 40, 40);
+}
+
+
+void drawWhackAMoleGreenMole(void)
+{
+    Display_drawRGBBitmapMask(
+        moleX,
+        moleY - 12,
+        (uint16_t *)greenmole_sprite,
+        40,
+        40,
+        (uint8_t *)greenmole_mask
+    );
+}
+
+void drawActiveMoles(void)
+{
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        if (!activeMoles[i].active)
+        {
+            continue;
+        }
+
+        int x = activeMoles[i].x;
+        int y = activeMoles[i].y - 12;
+
+        switch (activeMoles[i].color)
+        {
+            case MOLE_GREEN:
+                Display_drawRGBBitmapMask(x, y, (uint16_t *)greenmole_sprite,
+                    40, 40, (uint8_t *)greenmole_mask);
+                break;
+
+            case MOLE_RED:
+                Display_drawRGBBitmapMask(x, y, (uint16_t *)redmole_sprite,
+                    40, 40, (uint8_t *)redmole_mask);
+                break;
+
+            case MOLE_YELLOW:
+                Display_drawRGBBitmapMask(x, y, (uint16_t *)yellowmole_sprite,
+                    40, 40, (uint8_t *)yellowmole_mask);
+                break;
+
+            case MOLE_BLUE:
+                Display_drawRGBBitmapMask(x, y, (uint16_t *)bluemole_sprite,
+                    40, 40, (uint8_t *)bluemole_mask);
+                break;
+
+            case MOLE_GOLD:
+                Display_drawRGBBitmapMask(x, y, (uint16_t *)goldmole_sprite,
+                    40, 40, (uint8_t *)goldmole_mask);
+                break;
+        }
+    }
+}
+
+
+void updateMoleDisplay(void)
+{
+    static int previousActive[MAX_MOLES] = {0};
+    static int previousHole[MAX_MOLES] = {-1, -1, -1, -1, -1};
+    static int previousColor[MAX_MOLES] = {-1, -1, -1, -1, -1};
+
+    int changed = 0;
+
+    // Check whether any mole has appeared, disappeared, or changed
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        if (previousActive[i] != activeMoles[i].active ||
+            previousHole[i] != activeMoles[i].holePosition ||
+            previousColor[i] != activeMoles[i].color)
+        {
+            changed = 1;
+        }
+    }
+
+    // Save the current mole states
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        previousActive[i] = activeMoles[i].active;
+        previousHole[i] = activeMoles[i].holePosition;
+        previousColor[i] = activeMoles[i].color;
+    }
+
+    // Redraw the screen only when something changes
+    if (changed)
+    {
+        drawWhackAMoleScreen();
+    }
+}
+
+
+void drawWhackAMoleHoles(void)
+{
+    char holeText[3];
+
+    // Draw all 12 holes
+    for (int hole = 0; hole < 12; hole++)
+    {
+        int x = (hole % 4) * 40;
+        int y = 24 + ((hole / 4) * 30);
+
+        drawWhackAMoleHole(x, y);
+
+        snprintf(holeText, sizeof(holeText), "%d", hole);
+
+        Display_setTextSize(1, 1);
+        Display_setTextColor(ST7735_WHITE);
+        Display_setCursor(x + 16, y + 30);
+        Display_print(holeText);
+    }
+}
+
+void drawWhackAMoleScreen(void)
+{
+    // Start with only the grass background
+    drawWhackAMoleField();
+
+    // Draw holes only where active moles are located
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        if (activeMoles[i].active)
+        {
+            drawWhackAMoleHole(
+                activeMoles[i].x,
+                activeMoles[i].y
+            );
+        }
+    }
+
+    // Draw moles on top of their holes
+    drawActiveMoles();
+
+    // Draw score at the bottom of the screen
+char scoreText[30];
+
+Display_fillRect(0, 108, 160, 20, ST7735_BLACK);
+
+uint32_t elapsedTicks = timer - wmGameStartTime;
+
+uint32_t remainingTicks = 0;
+
+if (elapsedTicks < WM_GAME_DURATION_TICKS)
+{
+    remainingTicks = WM_GAME_DURATION_TICKS - elapsedTicks;
+}
+
+int remainingSeconds = (remainingTicks + 99) / 100;
+
+snprintf(scoreText, sizeof(scoreText),
+         "SCORE:%d TIME:%02d", wmScore, remainingSeconds);
+
+Display_setTextSize(1, 1);
+Display_setTextColor(ST7735_WHITE);
+Display_setCursor(4, 113);
+Display_print(scoreText);
+}
+
+int isHoleOccupied(int holePosition)
+{
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        if (activeMoles[i].active &&
+            activeMoles[i].holePosition == holePosition)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+int findAvailableMoleSlot(void)
+{
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        if (!activeMoles[i].active)
+        {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+int findAvailableHole(void)
+{
+    uint32_t randomValue = 0;
+
+    if (HAL_RNG_GenerateRandomNumber(&hrng, &randomValue) != HAL_OK)
+    {
+        randomValue = timer;
+    }
+
+    int startPosition = (randomValue ^ timer) % 12;
+
+    for (int i = 0; i < 12; i++)
+    {
+        int position = (startPosition + i) % 12;
+
+        if (!isHoleOccupied(position))
+        {
+            return position;
+        }
+    }
+
+    return -1;
+}
+
+int isMoleColorActive(MoleColor color)
+{
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        if (activeMoles[i].active &&
+            activeMoles[i].color == color)
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+int findAvailableHoleForColor(MoleColor color)
+{
+    int startPosition;
+
+    if (previousHoleByColor[color] == -1) {
+        uint32_t randomValue = 0;
+
+        if (HAL_RNG_GenerateRandomNumber(&hrng, &randomValue) != HAL_OK) {
+            randomValue = timer;
+        }
+
+        startPosition = randomValue % 12;
+    } else {
+        startPosition = (previousHoleByColor[color] + 1) % 12;
+    }
+
+    int fallback = -1;
+
+    for (int i = 0; i < 12; i++) {
+        int position = (startPosition + i) % 12;
+
+        if (!isHoleOccupied(position)) {
+            if (position != previousHoleByColor[color]) {
+                return position;
+            }
+
+            fallback = position;
+        }
+    }
+
+    return fallback;
+}
+
+int addMole(MoleColor color)
+{
+    if (isMoleColorActive(color))
+    {
+        return 0;
+    }
+
+    int slot = findAvailableMoleSlot();
+
+    if (slot == -1)
+    {
+        return 0;
+    }
+
+    int hole = findAvailableHoleForColor(color);
+
+    if (hole == -1)
+    {
+        return 0;
+    }
+
+    printf("SPAWN color=%d previous=%d new=%d\r\n",
+       color, previousHoleByColor[color], hole);
+
+    activeMoles[slot].active = 1;
+    activeMoles[slot].color = color;
+    activeMoles[slot].holePosition = hole;
+    previousHoleByColor[color] = hole;
+    activeMoles[slot].x = (hole % 4) * 40;
+    activeMoles[slot].y = 24 + ((hole / 4) * 30);
+    printf("DRAW color=%d hole=%d X=%d Y=%d\r\n",
+       color,
+       hole,
+       activeMoles[slot].x,
+       activeMoles[slot].y);
+    activeMoles[slot].requiredButton = color;
+    activeMoles[slot].spawnTime = timer;
+
+    return 1;
+}
+
+void updateMoleTimers(void)
+{
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        if (!activeMoles[i].active)
+        {
+            continue;
+        }
+
+        uint32_t duration = wmMoleTicks[wmDifficulty - 1];
+
+        if ((uint32_t)(timer - activeMoles[i].spawnTime) >= duration)
+{
+    activeMoles[i].active = 0;
+
+    wmMisses++;
+    wmCombo = 0;
+}
+    }
+}
+
+void updateMoleHits(void)
+{
+    static int previousButton = -1;
+
+    int pressedButton = readGameButton();
+
+    // Only register a new button press
+    if (pressedButton == -1 || pressedButton == previousButton)
+    {
+        previousButton = pressedButton;
+        return;
+    }
+
+    previousButton = pressedButton;
+
+    // Check every active mole
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        if (!activeMoles[i].active)
+        {
+            continue;
+        }
+
+        // Check whether the correct button was pressed
+        if (pressedButton == activeMoles[i].requiredButton)
+        {
+            activeMoles[i].active = 0;
+
+            wmHits++;
+            wmCombo++;
+
+            int points = NORMAL_MOLE_POINTS;
+
+            if (activeMoles[i].color == MOLE_GOLD)
+            {
+                points = GOLD_MOLE_POINTS;
+            }
+
+            if (wmCombo >= COMBO_REQUIREMENT)
+            {
+                points *= COMBO_MULTIPLIER;
+                wmCombo = 0;
+            }
+
+            wmScore += points;
+
+            printf("HIT! Score: %d\r\n", wmScore);
+
+            break;
+        }
+    }
+}
+
+MoleColor getRandomAvailableColor(void)
+{
+    uint32_t randomValue = 0;
+
+    if (HAL_RNG_GenerateRandomNumber(&hrng, &randomValue) != HAL_OK)
+    {
+        randomValue = timer;
+    }
+
+    int colorCount = wmColorCount[wmDifficulty - 1];
+
+    for (int i = 0; i < colorCount; i++)
+    {
+        int color = randomValue % colorCount;
+
+        if (!isMoleColorActive((MoleColor)color))
+        {
+            return (MoleColor)color;
+        }
+
+        randomValue++;
+    }
+
+    return (MoleColor)-1;
+}
+
+int getRandomGoldButton(void)
+{
+    uint32_t randomValue = 0;
+
+    if (HAL_RNG_GenerateRandomNumber(&hrng, &randomValue) != HAL_OK)
+    {
+        randomValue = timer;
+    }
+
+    int availableButtons[4];
+    int count = 0;
+
+    for (int color = 0; color < 4; color++)
+    {
+        if (!isMoleColorActive((MoleColor)color))
+        {
+            availableButtons[count] = color;
+            count++;
+        }
+    }
+
+    if (count == 0)
+    {
+        return -1;
+    }
+
+    return availableButtons[randomValue % count];
+}
+
+int addGoldMole(void)
+{
+    if (isMoleColorActive(MOLE_GOLD))
+    {
+        return 0;
+    }
+
+    int slot = findAvailableMoleSlot();
+
+    if (slot == -1)
+    {
+        return 0;
+    }
+
+    int hole = findAvailableHoleForColor(MOLE_GOLD);
+
+    if (hole == -1)
+    {
+        return 0;
+    }
+
+    int button = getRandomGoldButton();
+
+    if (button == -1)
+    {
+        return 0;
+    }
+
+    activeMoles[slot].active = 1;
+    activeMoles[slot].color = MOLE_GOLD;
+    activeMoles[slot].holePosition = hole;
+    previousHoleByColor[MOLE_GOLD] = hole;
+    activeMoles[slot].x = (hole % 4) * 40;
+    activeMoles[slot].y = 24 + ((hole / 4) * 30);
+    activeMoles[slot].requiredButton = button;
+    activeMoles[slot].spawnTime = timer;
+
+    goldButton = button;
+
+    return 1;
+}
+
+void spawnRegularMoles(void)
+{
+    int colorCount = wmColorCount[wmDifficulty - 1];
+
+    for (int color = 0; color < colorCount; color++)
+    {
+        if (!isMoleColorActive((MoleColor)color))
+        {
+            addMole((MoleColor)color);
+        }
+    }
+}
+
+void updateMoleSpawning(void)
+{
+    uint32_t spawnInterval = wmWaitTicks[wmDifficulty - 1];
+
+    if ((uint32_t)(timer - lastRegularSpawnTime) < spawnInterval)
+    {
+        return;
+    }
+
+    lastRegularSpawnTime = timer;
+
+    uint32_t randomValue = 0;
+
+    if (HAL_RNG_GenerateRandomNumber(&hrng, &randomValue) != HAL_OK)
+    {
+        randomValue = timer;
+    }
+
+    // 10% chance to spawn a gold mole
+    if ((randomValue % 100) < GOLD_MOLE_CHANCE)
+    {
+        addGoldMole();
+    }
+    else
+    {
+        MoleColor color = getRandomAvailableColor();
+
+        if ((int)color >= 0)
+        {
+            addMole(color);
+        }
+    }
+}
+
+/* ===== RANDOM WHACK-A-MOLE HOLE ===== */
+
+void spawnWhackAMoleHole(void)
+{
+    uint32_t randomValue = 0;
+
+    if (HAL_RNG_GenerateRandomNumber(&hrng, &randomValue) != HAL_OK)
+    {
+        randomValue = timer;
+    }
+
+    int position = randomValue % 12;
+
+    moleX = (position % 4) * 40;
+    moleY = 24 + ((position / 4) * 30);
+
+    drawWhackAMoleHole(moleX, moleY);
 }
 
 /* ===== GUITAR HERO PLAYING SCREEN ===== */
@@ -613,6 +1396,7 @@ int main(void) {
   MX_SPI2_Init();
   MX_RNG_Init();
   MX_TIM1_Init();
+  MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
 
   /* USER CODE END 2 */
@@ -684,142 +1468,216 @@ int main(void) {
   TFTShield18_setBacklight(TFTSHIELD_BACKLIGHT_ON);
 
   showGuitarHeroWelcome();
-  /* ===== GUITAR HERO MAIN GAME LOOP ===== */
 
-  while (1) {
-    // Run game updates once per TIM2 timer tick
+/* ===== WHACK-A-MOLE MAIN GAME LOOP ===== */
+
+volatile uint32_t potValue = 0;
+while (1)
+{
+  potValue = readPotentiometer();
+    // Update the game once per TIM2 timer tick
     uint32_t currentTick = timer;
 
-    if (currentTick == lastGameTick) {
-      continue;
+    if (currentTick == lastGameTick)
+    {
+        continue;
     }
 
     lastGameTick = currentTick;
 
+    // Check for a new SELECT button press
     int currentSelect = selectPressed();
-
     int newSelectPress = currentSelect && !previousSelect;
 
     previousSelect = currentSelect;
 
-    if (newSelectPress && ghState != GH_WELCOME) {
-      allLightsOff();
 
-      ghScore = 0;
-      ghMisses = 0;
+    if (wmState == WM_WELCOME)
+{
+    uint32_t potValue = readPotentiometer();
 
-      resetGuitarHeroNotes();
-
-      ghState = GH_WELCOME;
-      showGuitarHeroWelcome();
-
-      continue;
+    if (potValue < 1365)
+    {
+        wmDifficulty = 1;  // Easy
     }
-    if (ghState == GH_WELCOME) {
-      if (newSelectPress) {
-        ghState = GH_COUNTDOWN;
-        ghStateStartTime = timer;
-        lastCountdownNumber = 3;
-
-        Display_fillScreen(ST7735_BLACK);
-        Display_setTextSize(5, 5);
-        Display_setTextColor(ST7735_WHITE);
-        Display_setCursor(65, 40);
-        Display_print("3");
-      }
+    else if (potValue < 2730)
+    {
+        wmDifficulty = 2;  // Medium
+    }
+    else
+    {
+        wmDifficulty = 3;  // Hard
     }
 
-    else if (ghState == GH_COUNTDOWN) {
-      uint32_t elapsed = timer - ghStateStartTime;
+    if (wmDifficulty != wmDisplayedDifficulty)
 
-      if (elapsed >= 300) {
-        ghState = GH_PLAYING;
-        ghStateStartTime = timer;
+if (wmDifficulty != wmDisplayedDifficulty)
+{
+    Display_fillRect(6, 88, 148, 8, ST7735_BLACK);
 
-        Display_fillScreen(ST7735_BLACK);
-        Display_setTextSize(5, 5);
-        Display_setTextColor(ST7735_GREEN);
-        Display_setCursor(35, 40);
-        Display_print("GO!");
-      } else {
-        int countdownNumber = 3 - (elapsed / 100);
+    Display_setTextSize(1, 1);
+    Display_setTextColor(ST7735_WHITE);
+    Display_setCursor(17, 89);
 
-        if (countdownNumber != lastCountdownNumber) {
-          Display_fillScreen(ST7735_BLACK);
-          Display_setTextSize(5, 5);
-          Display_setTextColor(ST7735_WHITE);
-          Display_setCursor(65, 40);
-
-          if (countdownNumber == 2) {
-            Display_print("2");
-          } else if (countdownNumber == 1) {
-            Display_print("1");
-          }
-
-          lastCountdownNumber = countdownNumber;
-        }
-      }
+    if (wmDifficulty == 1)
+    {
+        Display_print("Difficulty: EASY");
+    }
+    else if (wmDifficulty == 2)
+    {
+        Display_print("Difficulty: MEDIUM");
+    }
+    else
+    {
+        Display_print("Difficulty: HARD");
     }
 
-    else if (ghState == GH_PLAYING) {
-      if ((uint32_t)(timer - ghStateStartTime) >= 100) {
-        resetGuitarHeroNotes();
-        showGuitarHeroLanes();
-        ghState = GH_PLAYING_READY;
-      }
-    }
+    wmDisplayedDifficulty = wmDifficulty;
+}
+}
 
-    else if (ghState == GH_PLAYING_READY) {
-      updateGuitarHeroSpawning();
-      updateGuitarHeroHits();
-      updateGuitarHeroMovement();
-
-      if ((uint32_t)(timer - musicStartTime) >= (65 / 2) * NOTE_MOVE_TICKS) {
-        updateGuitarHeroMusic();
-      }
-
-      if (guitarHeroSongFinished()) {
+    // Start the game when SELECT is pressed
+    if (wmState == WM_WELCOME && newSelectPress)
+    {
         allLightsOff();
 
-        Display_fillScreen(ST7735_BLACK);
-        Display_setTextSize(2, 2);
+        wmScore = 0;
+        wmHits = 0;
+        wmMisses = 0;
+        wmCombo = 0;
 
-        if (ghScore >= 200) {
-          ghState = GH_WIN;
+        for (int i = 0; i < MAX_MOLES; i++)
+          {
+            activeMoles[i].active = 0;
+          }
 
-          Display_setTextColor(ST7735_GREEN);
-          Display_setCursor(25, 35);
-          Display_print("YOU WIN!");
-        } else {
-          ghState = GH_LOSE;
+          addMole(MOLE_GREEN);
 
-          Display_setTextColor(ST7735_RED);
-          Display_setCursor(20, 35);
-          Display_print("GAME OVER");
+          lastRegularSpawnTime = timer;
+          lastGoldSpawnTime = timer;
+
+          drawWhackAMoleScreen();
+
+        wmGameStartTime = timer;
+wmStateStartTime = timer;
+
+wmLastDisplayedSeconds = -1;
+wmSelectPressStartTime = 0;
+wmSelectHoldHandled = 0;
+
+wmState = WM_HOLE;
+    }
+
+
+else if (wmState == WM_HOLE)
+{
+    // Track how long SELECT is held
+    if (currentSelect)
+    {
+        if (wmSelectPressStartTime == 0)
+        {
+            wmSelectPressStartTime = timer;
         }
 
-        char finalText[30];
+        if (!wmSelectHoldHandled &&
+            (uint32_t)(timer - wmSelectPressStartTime) >= WM_SELECT_HOLD_TICKS)
+        {
+            wmSelectHoldHandled = 1;
 
-        snprintf(finalText, sizeof(finalText), "Score: %d", ghScore);
+            for (int i = 0; i < MAX_MOLES; i++)
+            {
+                activeMoles[i].active = 0;
+            }
 
-        Display_setTextSize(1, 1);
-        Display_setTextColor(ST7735_WHITE);
-        Display_setCursor(35, 75);
-        Display_print(finalText);
-        // Display instructions for returning to the welcome screen
-        Display_setTextColor(ST7735_YELLOW);
-        Display_setCursor(20, 100);
-        Display_print("press SELECT to exit");
-      }
+            allLightsOff();
+
+            wmState = WM_WELCOME;
+            wmSelectPressStartTime = 0;
+            showGuitarHeroWelcome();
+        }
     }
-  }
+    else
+    {
+        wmSelectPressStartTime = 0;
+        wmSelectHoldHandled = 0;
+    }
+
+    // Continue only if the game is still active
+    if (wmState == WM_HOLE)
+    {
+        // Check whether the 60-second game has ended
+        if ((uint32_t)(timer - wmGameStartTime) >= WM_GAME_DURATION_TICKS)
+        {
+            for (int i = 0; i < MAX_MOLES; i++)
+            {
+                activeMoles[i].active = 0;
+            }
+
+            allLightsOff();
+
+            // Switch to results screen
+wmState = WM_RESULTS;
+updateHighScores();
+showWhackAMoleResults();
+        }
+        else
+        {
+            // Calculate remaining game time
+            uint32_t elapsedTicks = timer - wmGameStartTime;
+            uint32_t remainingTicks = WM_GAME_DURATION_TICKS - elapsedTicks;
+            int remainingSeconds = (remainingTicks + 99) / 100;
+
+            // Update the footer only when the displayed second changes
+            if (remainingSeconds != wmLastDisplayedSeconds)
+            {
+                char statusText[30];
+
+                Display_fillRect(0, 108, 160, 20, ST7735_BLACK);
+
+                snprintf(statusText, sizeof(statusText),
+                         "SCORE:%d TIME:%02d", wmScore, remainingSeconds);
+
+                Display_setTextSize(1, 1);
+                Display_setTextColor(ST7735_WHITE);
+                Display_setCursor(4, 113);
+                Display_print(statusText);
+
+                wmLastDisplayedSeconds = remainingSeconds;
+            }
+
+            updateMoleSpawning();
+            updateMoleHits();
+            updateMoleTimers();
+            updateMoleDisplay();
+            updateMoleLEDs();
+        }
+    }
+}
+
+else if (wmState == WM_RESULTS && newSelectPress)
+{
+    allLightsOff();
+
+    for (int i = 0; i < MAX_MOLES; i++)
+    {
+        activeMoles[i].active = 0;
+    }
+
+    wmState = WM_WELCOME;
+
+    // Force the difficulty text to redraw
+    wmDisplayedDifficulty = -1;
+
+    showGuitarHeroWelcome();
+}
+
   
   /* USER CODE END WHILE */
 
   /* USER CODE BEGIN 3 */
 }
 /* USER CODE END 3 */
-
+}
 /**
  * @brief System Clock Configuration
  * @retval None
@@ -1245,6 +2103,66 @@ static void MX_GPIO_Init(void) {
 }
 
 /* USER CODE BEGIN 4 */
+
+static void MX_ADC1_Init(void)
+{
+    ADC_ChannelConfTypeDef sConfig = {0};
+
+    hadc1.Instance = ADC1;
+
+    hadc1.Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV1;
+    hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+    hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+    hadc1.Init.ScanConvMode = ADC_SCAN_DISABLE;
+    hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+    hadc1.Init.LowPowerAutoWait = DISABLE;
+    hadc1.Init.ContinuousConvMode = DISABLE;
+    hadc1.Init.NbrOfConversion = 1;
+    hadc1.Init.DiscontinuousConvMode = DISABLE;
+    hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+    hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+    hadc1.Init.SamplingMode = ADC_SAMPLING_MODE_NORMAL;
+    hadc1.Init.Overrun = ADC_OVR_DATA_PRESERVED;
+    hadc1.Init.OversamplingMode = DISABLE;
+
+    if (HAL_ADC_Init(&hadc1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    sConfig.Channel = ADC_CHANNEL_1;
+    sConfig.Rank = ADC_REGULAR_RANK_1;
+sConfig.SamplingTime = ADC_SAMPLETIME_6CYCLES_5;
+sConfig.SingleDiff = ADC_SINGLE_ENDED;
+sConfig.OffsetNumber = ADC_OFFSET_NONE;
+sConfig.Offset = 0;
+
+    if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+
+uint32_t readPotentiometer(void)
+{
+    uint32_t adcValue = 0;
+
+    if (HAL_ADC_Start(&hadc1) != HAL_OK)
+    {
+        return 0;
+    }
+
+    if (HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK)
+    {
+        adcValue = HAL_ADC_GetValue(&hadc1);
+    }
+
+    HAL_ADC_Stop(&hadc1);
+
+    return adcValue;
+}
+
 
 /* USER CODE END 4 */
 
